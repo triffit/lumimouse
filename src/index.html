@@ -1,0 +1,153 @@
+<!doctype html>
+<html lang="en" style="background:transparent">
+<head>
+  <meta charset="UTF-8" />
+  <title>LumiMouse</title>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    html, body { background: transparent; overflow: hidden; }
+    body {
+      font-family: 'Segoe UI', system-ui, sans-serif;
+      user-select: none;
+      -webkit-user-select: none;
+      padding: 6px;
+    }
+    .osd {
+      background: rgba(28, 28, 28, 0.94);
+      border: 1px solid rgba(255,255,255,0.08);
+      border-radius: 12px;
+      padding: 14px 20px;
+      display: flex;
+      align-items: center;
+      gap: 14px;
+    }
+    .icon {
+      font-size: 22px;
+      line-height: 1;
+      filter: brightness(1.2);
+    }
+    .bar-bg {
+      flex: 1;
+      height: 4px;
+      background: rgba(255,255,255,0.15);
+      border-radius: 2px;
+      overflow: hidden;
+    }
+    .bar-fill {
+      height: 100%;
+      background: #fff;
+      border-radius: 2px;
+      transition: width 0.08s ease-out;
+    }
+    .pct {
+      color: #e0e0e0;
+      font-size: 13px;
+      font-weight: 500;
+      min-width: 32px;
+      text-align: right;
+      font-variant-numeric: tabular-nums;
+    }
+    .about {
+      display: none;
+      background: rgba(28, 28, 28, 0.96);
+      border: 1px solid rgba(255,255,255,0.1);
+      border-radius: 12px;
+      padding: 24px 28px;
+      color: #e0e0e0;
+      text-align: center;
+    }
+    .about h2 {
+      font-size: 16px;
+      font-weight: 600;
+      color: #fff;
+      margin-bottom: 6px;
+    }
+    .about .version {
+      font-size: 12px;
+      color: #888;
+      margin-bottom: 12px;
+    }
+    .about p {
+      font-size: 13px;
+      line-height: 1.5;
+      color: #aaa;
+    }
+    .about .shortcut {
+      display: inline-block;
+      margin-top: 10px;
+      padding: 4px 10px;
+      background: rgba(255,255,255,0.08);
+      border-radius: 6px;
+      font-size: 12px;
+      color: #ccc;
+      letter-spacing: 0.3px;
+    }
+  </style>
+</head>
+<body>
+  <div class="osd" id="osd">
+    <span class="icon">☀️</span>
+    <div class="bar-bg">
+      <div class="bar-fill" id="bar" style="width:50%"></div>
+    </div>
+    <span class="pct" id="pct">50%</span>
+  </div>
+  <div class="about" id="about">
+    <h2>LumiMouse</h2>
+    <div class="version">v1.0.2</div>
+    <p>Adjust laptop screen brightness<br>with a simple mouse gesture.</p>
+    <span class="shortcut">Shift + Alt + Scroll</span>
+  </div>
+  <script>
+    const bar = document.getElementById('bar');
+    const pct = document.getElementById('pct');
+    const osd = document.getElementById('osd');
+    const about = document.getElementById('about');
+    let hideTimer;
+    let mode = 'osd';
+
+    function showView(which) {
+      mode = which;
+      osd.style.display = which === 'osd' ? 'flex' : 'none';
+      about.style.display = which === 'about' ? 'block' : 'none';
+    }
+
+    async function getWin() {
+      return window.__TAURI__.webviewWindow.getCurrentWebviewWindow();
+    }
+
+    async function resizeToOsd() {
+      try {
+        const win = await getWin();
+        await win.setSize(new window.__TAURI__.dpi.LogicalSize(340, 64));
+        await win.center();
+      } catch (_) {}
+    }
+
+    window.__TAURI__.event.listen('brightness-changed', async (e) => {
+      const v = e.payload;
+      bar.style.width = v + '%';
+      pct.textContent = v + '%';
+      if (mode !== 'osd') {
+        showView('osd');
+        await resizeToOsd();
+      }
+
+      clearTimeout(hideTimer);
+      hideTimer = setTimeout(async () => {
+        try { (await getWin()).hide(); } catch (_) {}
+      }, 1500);
+    });
+
+    window.__TAURI__.event.listen('show-about', async () => {
+      clearTimeout(hideTimer);
+      showView('about');
+      hideTimer = setTimeout(async () => {
+        try { (await getWin()).hide(); } catch (_) {}
+        showView('osd');
+        await resizeToOsd();
+      }, 5000);
+    });
+  </script>
+</body>
+</html>

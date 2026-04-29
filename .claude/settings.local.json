@@ -1,0 +1,13 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(cargo --version)",
+      "Bash(npm --version)",
+      "Bash(npm create *)",
+      "Bash(cp -r lumimouse/.gitignore lumimouse/.vscode lumimouse/package.json lumimouse/src lumimouse/src-tauri .)",
+      "Bash(rm -rf lumimouse/)",
+      "Bash(npm install *)",
+      "Bash(cargo build *)"
+    ]
+  }
+}
