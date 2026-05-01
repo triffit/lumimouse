@@ -1,10 +1,11 @@
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::sync::OnceLock;
+use std::sync::{Condvar, Mutex, OnceLock};
 use tauri::{AppHandle, Emitter, Manager};
 
 static APP: OnceLock<AppHandle> = OnceLock::new();
 static BRIGHTNESS: AtomicU8 = AtomicU8::new(50);
 static BRIGHTNESS_DIRTY: AtomicBool = AtomicBool::new(false);
+static BRIGHTNESS_SIGNAL: OnceLock<(Mutex<()>, Condvar)> = OnceLock::new();
 
 const STEP: u8 = 5;
 
@@ -48,10 +49,17 @@ mod brightness {
 
 #[cfg(windows)]
 fn start_brightness_applicator() {
-    std::thread::spawn(|| loop {
-        std::thread::sleep(std::time::Duration::from_millis(80));
-        if BRIGHTNESS_DIRTY.swap(false, Ordering::Relaxed) {
-            brightness::set(BRIGHTNESS.load(Ordering::Relaxed));
+    BRIGHTNESS_SIGNAL.get_or_init(|| (Mutex::new(()), Condvar::new()));
+    std::thread::spawn(|| {
+        let (lock, cvar) = BRIGHTNESS_SIGNAL.get().unwrap();
+        loop {
+            {
+                let guard = lock.lock().unwrap();
+                let _ = cvar.wait_timeout(guard, std::time::Duration::from_millis(50));
+            }
+            if BRIGHTNESS_DIRTY.swap(false, Ordering::Relaxed) {
+                brightness::set(BRIGHTNESS.load(Ordering::Relaxed));
+            }
         }
     });
 }
@@ -65,6 +73,9 @@ fn adjust_brightness(up: bool) {
     };
     BRIGHTNESS.store(new_val, Ordering::Relaxed);
     BRIGHTNESS_DIRTY.store(true, Ordering::Relaxed);
+    if let Some((_, cvar)) = BRIGHTNESS_SIGNAL.get() {
+        cvar.notify_one();
+    }
 
     if let Some(app) = APP.get() {
         let _ = app.emit("brightness-changed", new_val);
