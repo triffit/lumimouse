@@ -11,46 +11,150 @@ const STEP: u8 = 5;
 
 #[cfg(windows)]
 mod brightness {
-    use std::os::windows::process::CommandExt;
-    use std::process::Command;
+    use windows::core::*;
+    use windows::Win32::System::Com::*;
+    use windows::Win32::System::Rpc::*;
+    use windows::Win32::System::Wmi::*;
 
-    const CREATE_NO_WINDOW: u32 = 0x08000000;
-
-    pub fn get() -> u8 {
-        Command::new("powershell.exe")
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-Command",
-                "(Get-WmiObject -Namespace root/WMI -Class WmiMonitorBrightness).CurrentBrightness",
-            ])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-            .ok()
-            .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse().ok())
-            .unwrap_or(50)
+    pub struct Wmi {
+        services: IWbemServices,
     }
 
-    pub fn set(value: u8) {
-        let _ = Command::new("powershell.exe")
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-Command",
-                &format!(
-                    "(Get-WmiObject -Namespace root/WMI -Class WmiMonitorBrightnessMethods).WmiSetBrightness(1,{})",
-                    value
-                ),
-            ])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output();
+    pub unsafe fn init() -> Result<Wmi> {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED).ok();
+        let locator: IWbemLocator =
+            CoCreateInstance(&WbemLocator, None, CLSCTX_INPROC_SERVER)?;
+        let services = locator.ConnectServer(
+            &BSTR::from("ROOT\\WMI"),
+            &BSTR::new(),
+            &BSTR::new(),
+            &BSTR::new(),
+            0,
+            &BSTR::new(),
+            None,
+        )?;
+        CoSetProxyBlanket(
+            &services,
+            RPC_C_AUTHN_WINNT,
+            RPC_C_AUTHZ_NONE,
+            None,
+            RPC_C_AUTHN_LEVEL_CALL,
+            RPC_C_IMP_LEVEL_IMPERSONATE,
+            None,
+            EOAC_NONE,
+        )?;
+        Ok(Wmi { services })
+    }
+
+    pub unsafe fn get(wmi: &Wmi) -> Option<u8> {
+        let enumerator = wmi
+            .services
+            .ExecQuery(
+                &BSTR::from("WQL"),
+                &BSTR::from("SELECT CurrentBrightness FROM WmiMonitorBrightness"),
+                WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY,
+                None,
+            )
+            .ok()?;
+        let mut row: [Option<IWbemClassObject>; 1] = [None];
+        let mut got = 0u32;
+        enumerator
+            .Next(WBEM_INFINITE, &mut row, &mut got)
+            .ok()
+            .ok()?;
+        if got == 0 {
+            return None;
+        }
+        let obj = row[0].as_ref()?;
+        let mut v = VARIANT::default();
+        obj.Get(w!("CurrentBrightness"), 0, &mut v, None, None)
+            .ok()?;
+        let n: u32 = (&v).try_into().ok()?;
+        Some(n as u8)
+    }
+
+    pub unsafe fn set(wmi: &Wmi, value: u8) -> Option<()> {
+        let enumerator = wmi
+            .services
+            .ExecQuery(
+                &BSTR::from("WQL"),
+                &BSTR::from("SELECT * FROM WmiMonitorBrightnessMethods"),
+                WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY,
+                None,
+            )
+            .ok()?;
+
+        let mut class_obj: Option<IWbemClassObject> = None;
+        wmi.services
+            .GetObject(
+                &BSTR::from("WmiMonitorBrightnessMethods"),
+                WBEM_GENERIC_FLAG_TYPE(0),
+                None,
+                Some(&mut class_obj),
+                None,
+            )
+            .ok()?;
+        let class_obj = class_obj?;
+        let mut in_class: Option<IWbemClassObject> = None;
+        class_obj
+            .GetMethod(
+                w!("WmiSetBrightness"),
+                0,
+                &mut in_class,
+                std::ptr::null_mut(),
+            )
+            .ok()?;
+        let in_class = in_class?;
+
+        loop {
+            let mut row: [Option<IWbemClassObject>; 1] = [None];
+            let mut got = 0u32;
+            enumerator
+                .Next(WBEM_INFINITE, &mut row, &mut got)
+                .ok()
+                .ok()?;
+            if got == 0 {
+                break;
+            }
+            let obj = row[0].as_ref()?;
+            let mut path_v = VARIANT::default();
+            obj.Get(w!("__PATH"), 0, &mut path_v, None, None).ok()?;
+            let path: BSTR = (&path_v).try_into().ok()?;
+
+            let in_params = in_class.SpawnInstance(0).ok()?;
+            let timeout = VARIANT::from(1i32);
+            in_params.Put(w!("Timeout"), 0, &timeout, 0).ok()?;
+            let bright = VARIANT::from(value);
+            in_params.Put(w!("Brightness"), 0, &bright, 0).ok()?;
+
+            let _ = wmi.services.ExecMethod(
+                &path,
+                &BSTR::from("WmiSetBrightness"),
+                WBEM_GENERIC_FLAG_TYPE(0),
+                None,
+                &in_params,
+                None,
+                None,
+            );
+        }
+        Some(())
     }
 }
 
 #[cfg(windows)]
 fn start_brightness_applicator() {
     BRIGHTNESS_SIGNAL.get_or_init(|| (Mutex::new(()), Condvar::new()));
-    std::thread::spawn(|| {
+    std::thread::spawn(|| unsafe {
+        let wmi = match brightness::init() {
+            Ok(w) => w,
+            Err(_) => return,
+        };
+        let initial = brightness::get(&wmi).unwrap_or(50);
+        BRIGHTNESS.store(initial, Ordering::Relaxed);
+        if let Some(app) = APP.get() {
+            let _ = app.emit("brightness-changed", initial);
+        }
+
         let (lock, cvar) = BRIGHTNESS_SIGNAL.get().unwrap();
         loop {
             {
@@ -58,7 +162,7 @@ fn start_brightness_applicator() {
                 let _ = cvar.wait_timeout(guard, std::time::Duration::from_millis(50));
             }
             if BRIGHTNESS_DIRTY.swap(false, Ordering::Relaxed) {
-                brightness::set(BRIGHTNESS.load(Ordering::Relaxed));
+                let _ = brightness::set(&wmi, BRIGHTNESS.load(Ordering::Relaxed));
             }
         }
     });
@@ -134,12 +238,6 @@ pub fn run() {
         .setup(|app| {
             APP.set(app.handle().clone()).ok();
 
-            #[cfg(windows)]
-            {
-                let initial = brightness::get();
-                BRIGHTNESS.store(initial, Ordering::Relaxed);
-            }
-
             use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
             use tauri::tray::TrayIconBuilder;
 
@@ -156,7 +254,7 @@ pub fn run() {
                     match event.id.as_ref() {
                         "about" => {
                             if let Some(win) = app.get_webview_window("osd") {
-                                let _ = win.set_size(tauri::LogicalSize::new(340.0, 200.0));
+                                let _ = win.set_size(tauri::LogicalSize::new(340.0, 216.0));
                                 let _ = win.center();
                                 let _ = app.emit("show-about", ());
                                 let _ = win.show();
