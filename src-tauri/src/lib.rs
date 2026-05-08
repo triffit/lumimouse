@@ -5,13 +5,19 @@ mod ui;
 
 use std::sync::Arc;
 
-use tauri::Manager;
+use tauri::{Manager, State};
 
 use brightness::Controller;
+
+#[tauri::command]
+fn get_brightness(controller: State<'_, Arc<Controller>>) -> Option<u8> {
+    controller.current()
+}
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .invoke_handler(tauri::generate_handler![get_brightness])
         .setup(|app| {
             tray::setup(app)?;
 

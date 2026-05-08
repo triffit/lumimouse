@@ -130,20 +130,36 @@
       } catch (_) {}
     }
 
-    window.__TAURI__.event.listen('brightness-changed', async (e) => {
-      const v = e.payload;
+    function render(v) {
       bar.style.width = v + '%';
       pct.textContent = v + '%';
+    }
+
+    async function flashOsd(v) {
+      render(v);
       if (mode !== 'osd') {
         showView('osd');
         await resizeToOsd();
       }
-
+      try { (await getWin()).show(); } catch (_) {}
       clearTimeout(hideTimer);
       hideTimer = setTimeout(async () => {
         try { (await getWin()).hide(); } catch (_) {}
       }, 1500);
-    });
+    }
+
+    window.__TAURI__.event.listen('brightness-changed', (e) => flashOsd(e.payload));
+
+    (async () => {
+      const invoke = window.__TAURI__.core.invoke;
+      for (let i = 0; i < 30; i++) {
+        try {
+          const v = await invoke('get_brightness');
+          if (typeof v === 'number') { await flashOsd(v); return; }
+        } catch (_) {}
+        await new Promise(r => setTimeout(r, 100));
+      }
+    })();
 
     window.__TAURI__.event.listen('show-about', async () => {
       clearTimeout(hideTimer);

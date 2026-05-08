@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
@@ -11,7 +12,6 @@ pub mod wmi;
 pub const STEP: u8 = 5;
 pub const MIN: u8 = 0;
 pub const MAX: u8 = 100;
-const FALLBACK_BRIGHTNESS: u8 = 50;
 const SIGNAL_TIMEOUT: Duration = Duration::from_millis(50);
 
 #[derive(Debug)]
@@ -73,8 +73,9 @@ impl Signal {
 }
 
 pub struct Controller {
-    target: Mutex<u8>,
+    pending: AtomicI32,
     signal: Arc<Signal>,
+    current: Mutex<Option<u8>>,
 }
 
 impl Controller {
@@ -84,8 +85,9 @@ impl Controller {
         B: Backend,
     {
         let controller = Arc::new(Self {
-            target: Mutex::new(FALLBACK_BRIGHTNESS),
+            pending: AtomicI32::new(0),
             signal: Arc::new(Signal::new()),
+            current: Mutex::new(None),
         });
         let inner = Arc::clone(&controller);
         std::thread::spawn(move || {
@@ -97,43 +99,60 @@ impl Controller {
                 }
             };
             if let Ok(initial) = backend.get() {
-                if let Ok(mut t) = inner.target.lock() {
-                    *t = initial;
-                }
-                ui::show_brightness(&app, initial);
+                inner.store_current(initial);
             }
-            inner.run(backend);
+            inner.run(backend, &app);
         });
         controller
     }
 
-    pub fn adjust(&self, up: bool, app: &AppHandle) {
-        let next = {
-            let Ok(mut target) = self.target.lock() else { return; };
-            let cur = *target;
-            let next = if up {
-                cur.saturating_add(STEP).min(MAX)
-            } else {
-                cur.saturating_sub(STEP).max(MIN)
-            };
-            if next == cur {
-                return;
-            }
-            *target = next;
-            next
-        };
-        self.signal.raise();
-        ui::show_brightness(app, next);
+    pub fn current(&self) -> Option<u8> {
+        self.current.lock().ok().and_then(|g| *g)
     }
 
-    fn run(&self, backend: impl Backend) {
+    fn store_current(&self, value: u8) {
+        if let Ok(mut g) = self.current.lock() {
+            *g = Some(value);
+        }
+    }
+
+    pub fn adjust(&self, up: bool, _app: &AppHandle) {
+        self.pending
+            .fetch_add(if up { 1 } else { -1 }, Ordering::SeqCst);
+        self.signal.raise();
+    }
+
+    fn run(&self, backend: impl Backend, app: &AppHandle) {
         loop {
-            if self.signal.wait_and_take() {
-                let value = self.target.lock().map(|g| *g).unwrap_or(FALLBACK_BRIGHTNESS);
-                if let Err(e) = backend.set(value) {
-                    eprintln!("[lumimouse] {e}");
-                }
+            if !self.signal.wait_and_take() {
+                continue;
             }
+            let delta = self.pending.swap(0, Ordering::SeqCst);
+            if delta == 0 {
+                continue;
+            }
+            // Re-read actual brightness so steps are always relative to truth,
+            // even if another app moved the slider or our cache is stale.
+            let cur = match backend.get() {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("[lumimouse] {e}");
+                    continue;
+                }
+            };
+            self.store_current(cur);
+            let next = (cur as i32 + delta * STEP as i32)
+                .clamp(MIN as i32, MAX as i32) as u8;
+            if next == cur {
+                ui::show_brightness(app, cur);
+                continue;
+            }
+            if let Err(e) = backend.set(next) {
+                eprintln!("[lumimouse] {e}");
+                continue;
+            }
+            self.store_current(next);
+            ui::show_brightness(app, next);
         }
     }
 }
